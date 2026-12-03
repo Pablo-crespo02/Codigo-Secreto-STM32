@@ -67,8 +67,6 @@ ctrlp.root
 *.html
 Debug/
 Release/
-Drivers/
-Drivers\
 .settings/stm32cubeide.project.prefs
 .settings/language.settings.xml
 .settings/language.settings.xml

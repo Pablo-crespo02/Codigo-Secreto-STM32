@@ -37,6 +37,7 @@
 #define DEBOUNCE_MS         200 //ms de antirrebote
 #define ADC_READ_MS         20U
 #define PWM_MAX_ARR         4095U
+#define PWM_MIN_BRILLO      30U     // Minimo visible para que no se apague el LED con el brillo al minimo
 
 //DISPLAY
 #define BTN_SUBIR_PORT      GPIOB
@@ -122,7 +123,7 @@ static void mostrar_digito_7seg(uint8_t digito)
 
     uint8_t mask = tabla_digitos_7seg[digito];
 
-    /* Apagamos todos los segmentos primero (SET = nivel alto en anodo comun) */
+    /* Encendemos todos los segmentos primero (SET = nivel alto en anodo comun) */
     HAL_GPIO_WritePin(GPIOD, SEG_ALL_MASK, GPIO_PIN_SET);
 
     /* Encendemos solo los segmentos activos (RESET = nivel bajo en anodo comun) */
@@ -141,7 +142,12 @@ static void actualizar_brillo_led_adc(void)
     {
         uint32_t valor_adc = HAL_ADC_GetValue(&hadc1); // 0..4095 (12 bits)
         uint32_t arr = LED_BRILLO_TIM->Instance->ARR;
-        uint32_t compare = (arr == PWM_MAX_ARR) ? valor_adc : ((valor_adc * arr) / PWM_MAX_ARR);
+
+        /* Escala 0..4095 a PWM_MIN_BRILLO..PWM_MAX_ARR */
+        uint32_t pulso_base = PWM_MIN_BRILLO +
+                              ((valor_adc * (PWM_MAX_ARR - PWM_MIN_BRILLO)) / PWM_MAX_ARR);
+
+        uint32_t compare = (arr == PWM_MAX_ARR) ? pulso_base : ((pulso_base * arr) / PWM_MAX_ARR);
 
         __HAL_TIM_SET_COMPARE(LED_BRILLO_TIM, LED_BRILLO_CH, compare);
     }
@@ -191,11 +197,8 @@ int main(void)
 
   /* USER CODE END Init */
 
-  /* Configure the system clock */
-  SystemClock_Config();
-
   /* USER CODE BEGIN SysInit */
-
+  SystemClock_Config();
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
@@ -238,10 +241,9 @@ int main(void)
               actualizar_brillo_led_adc();
              }
     /* USER CODE END WHILE */
-
+      }
     /* USER CODE BEGIN 3 */
   /* USER CODE END 3 */
-}
 }
 /**
   * @brief System Clock Configuration
@@ -283,6 +285,7 @@ void SystemClock_Config(void)
     Error_Handler();
   }
 }
+
 /**
   * @brief ADC1 Initialization Function
   * @param None
@@ -411,8 +414,8 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOD_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_2|GPIO_PIN_4
-                          |GPIO_PIN_5|GPIO_PIN_6, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_2|GPIO_PIN_3
+                          |GPIO_PIN_4|GPIO_PIN_5|GPIO_PIN_6, GPIO_PIN_RESET);
 
   /*Configure GPIO pins : PB12 PB13 */
   GPIO_InitStruct.Pin = GPIO_PIN_12|GPIO_PIN_13;
@@ -420,19 +423,13 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PD0 PD1 PD2 PD4
-                           PD5 PD6 */
-  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_2|GPIO_PIN_4
-                          |GPIO_PIN_5|GPIO_PIN_6;
+  /*Configure GPIO pins : PD0 PD1 PD2 PD3
+                           PD4 PD5 PD6 */
+  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_2|GPIO_PIN_3
+                          |GPIO_PIN_4|GPIO_PIN_5|GPIO_PIN_6;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
-
-  /*Configure GPIO pin : PD3 */
-  GPIO_InitStruct.Pin = GPIO_PIN_3;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
 
   /* EXTI interrupt init*/
