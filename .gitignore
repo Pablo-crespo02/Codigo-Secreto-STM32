@@ -67,3 +67,13 @@ ctrlp.root
 *.html
 Debug/
 Release/
+.settings/stm32cubeide.project.prefs
+.settings/language.settings.xml
+Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_tim.h
+Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_tim_ex.h
+Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_ll_adc.h
+/Drivers
+/Drivers
+/Drivers/CMSIS/Device/ST/STM32F4xx/Include
+Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal.c
+.settings/stm32cubeide.project.prefs

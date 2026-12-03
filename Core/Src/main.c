@@ -35,12 +35,17 @@
 #define CONTADOR_MIN        0U //Valor mínimo del display
 #define CONTADOR_MAX        7U //valor máximo del display
 #define DEBOUNCE_MS         200 //ms de antirrebote
+#define ADC_READ_MS         20U
+#define PWM_MAX_ARR         4095U
 
 //DISPLAY
 #define BTN_SUBIR_PORT      GPIOB
 #define BTN_SUBIR_PIN       GPIO_PIN_12
 #define BTN_BAJAR_PORT      GPIOB
 #define BTN_BAJAR_PIN       GPIO_PIN_13
+
+#define LED_BRILLO_TIM      (&htim4) //Canal 4 para el regulador de brillo
+#define LED_BRILLO_CH       TIM_CHANNEL_4
 
 /* Mapeo de segmentos DISPLAY:
  * PD0 -> Seg A (Pin 10)
@@ -68,6 +73,9 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+ADC_HandleTypeDef hadc1;
+
+TIM_HandleTypeDef htim4;
 
 /* USER CODE BEGIN PV */
 /* En anodo comun: 1 = segmento encendido, 0 = apagado.
@@ -89,14 +97,18 @@ static volatile bool flag_subir = false; //Flag Display
 static volatile bool flag_bajar = false; //Flag Display
 static uint32_t ultimo_tick_subir = 0U;
 static uint32_t ultimo_tick_bajar = 0U;
-
+static uint32_t ultimo_tick_adc = 0U;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_ADC1_Init(void);
+static void MX_TIM4_Init(void);
 /* USER CODE BEGIN PFP */
 static void mostrar_digito_7seg(uint8_t digito); // Enciende los segmentos PD0..PD6
+static void actualizar_brillo_led_adc(void);        // Lee ADC1 (PA1) y ajusta el PWM de TIM4_CH4 (PD15)
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -122,6 +134,19 @@ static void mostrar_digito_7seg(uint8_t digito)
     if (mask & (1U << 5)) HAL_GPIO_WritePin(GPIOD, SEG_F_PIN, GPIO_PIN_RESET);
     if (mask & (1U << 6)) HAL_GPIO_WritePin(GPIOD, SEG_G_PIN, GPIO_PIN_RESET);
 }
+static void actualizar_brillo_led_adc(void)
+{
+    HAL_ADC_Start(&hadc1);
+    if (HAL_ADC_PollForConversion(&hadc1, 10U) == HAL_OK)
+    {
+        uint32_t valor_adc = HAL_ADC_GetValue(&hadc1); // 0..4095 (12 bits)
+        uint32_t arr = LED_BRILLO_TIM->Instance->ARR;
+        uint32_t compare = (arr == PWM_MAX_ARR) ? valor_adc : ((valor_adc * arr) / PWM_MAX_ARR);
+
+        __HAL_TIM_SET_COMPARE(LED_BRILLO_TIM, LED_BRILLO_CH, compare);
+    }
+    HAL_ADC_Stop(&hadc1);
+}
 
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) //Configuración de la función callback (activa flags)
 {
@@ -146,6 +171,10 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) //Configuración de la función c
 }
 /* USER CODE END 0 */
 
+/**
+  * @brief  The application entry point.
+  * @retval int
+  */
 int main(void)
 {
 
@@ -171,6 +200,8 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_ADC1_Init();
+  MX_TIM4_Init();
   /* USER CODE BEGIN 2 */
   mostrar_digito_7seg(contador);
   /* USER CODE END 2 */
@@ -200,14 +231,22 @@ int main(void)
           {
               mostrar_digito_7seg(contador);
           }
-          /* USER CODE END WHILE */
+          uint32_t ahora = HAL_GetTick();
+             if ((ahora - ultimo_tick_adc) >= ADC_READ_MS)
+             {
+              ultimo_tick_adc = ahora;
+              actualizar_brillo_led_adc();
+             }
+    /* USER CODE END WHILE */
 
-          /* USER CODE BEGIN 3 */
-          /* USER CODE END 3 */
-      }
-  }
+    /* USER CODE BEGIN 3 */
+  /* USER CODE END 3 */
+}
 
-
+/**
+  * @brief System Clock Configuration
+  * @retval None
+  */
 void SystemClock_Config(void)
 {
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
@@ -246,6 +285,117 @@ void SystemClock_Config(void)
 }
 
 /**
+  * @brief ADC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_ADC1_Init(void)
+{
+
+  /* USER CODE BEGIN ADC1_Init 0 */
+
+  /* USER CODE END ADC1_Init 0 */
+
+  ADC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN ADC1_Init 1 */
+
+  /* USER CODE END ADC1_Init 1 */
+
+  /** Configure the global features of the ADC (Clock, Resolution, Data Alignment and number of conversion)
+  */
+  hadc1.Instance = ADC1;
+  hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV2;
+  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+  hadc1.Init.ScanConvMode = DISABLE;
+  hadc1.Init.ContinuousConvMode = DISABLE;
+  hadc1.Init.DiscontinuousConvMode = DISABLE;
+  hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
+  hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc1.Init.NbrOfConversion = 1;
+  hadc1.Init.DMAContinuousRequests = DISABLE;
+  hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
+  */
+  sConfig.Channel = ADC_CHANNEL_1;
+  sConfig.Rank = 1;
+  sConfig.SamplingTime = ADC_SAMPLETIME_3CYCLES;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN ADC1_Init 2 */
+
+  /* USER CODE END ADC1_Init 2 */
+
+}
+
+/**
+  * @brief TIM4 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM4_Init(void)
+{
+
+  /* USER CODE BEGIN TIM4_Init 0 */
+
+  /* USER CODE END TIM4_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
+
+  /* USER CODE BEGIN TIM4_Init 1 */
+
+  /* USER CODE END TIM4_Init 1 */
+  htim4.Instance = TIM4;
+  htim4.Init.Prescaler = 0;
+  htim4.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim4.Init.Period = 65535;
+  htim4.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim4.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim4, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_TIM_PWM_Init(&htim4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim4, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.Pulse = 0;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+  if (HAL_TIM_PWM_ConfigChannel(&htim4, &sConfigOC, TIM_CHANNEL_4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM4_Init 2 */
+
+  /* USER CODE END TIM4_Init 2 */
+  HAL_TIM_MspPostInit(&htim4);
+
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
@@ -257,12 +407,13 @@ static void MX_GPIO_Init(void)
 /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
   __HAL_RCC_GPIOD_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOD, GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_2|GPIO_PIN_4
-                          |GPIO_PIN_5|GPIO_PIN_6, GPIO_PIN_RESET);
+                          |GPIO_PIN_5|GPIO_PIN_6, GPIO_PIN_SET);
 
   /*Configure GPIO pins : PB12 PB13 */
   GPIO_InitStruct.Pin = GPIO_PIN_12|GPIO_PIN_13;
