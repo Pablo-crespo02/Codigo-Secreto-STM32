@@ -18,9 +18,9 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "i2c_lcd.h"
 #include <stdint.h>
 #include <stdbool.h>
 /* USER CODE END Includes */
@@ -34,19 +34,17 @@
 /* USER CODE BEGIN PD */
 #define CONTADOR_MIN        0U //Valor mínimo del display
 #define CONTADOR_MAX        7U //valor máximo del display
-#define DEBOUNCE_MS         200 //ms de antirrebote
-#define ADC_READ_MS         20U
-#define PWM_MAX_ARR         4095U
+#define DEBOUNCE_MS         200U //ms de antirrebote
+#define ADC_READ_MS         20U //intervalo de tiempo en ms entre lecturas del potenciómetro
+#define PWM_MAX_ARR         4095U //Tope del contador PWM
 #define PWM_MIN_BRILLO      30U     // Minimo visible para que no se apague el LED con el brillo al minimo
+#define LCD_I2C_ADDR        0x4E    // Dirección I2C de la "mochila" del LCD
 
 //DISPLAY
 #define BTN_SUBIR_PORT      GPIOB
-#define BTN_SUBIR_PIN       GPIO_PIN_12
+#define BTN_SUBIR_PIN       GPIO_PIN_12 //boton  subir contador
 #define BTN_BAJAR_PORT      GPIOB
-#define BTN_BAJAR_PIN       GPIO_PIN_13
-
-#define LED_BRILLO_TIM      (&htim4) //Canal 4 para el regulador de brillo
-#define LED_BRILLO_CH       TIM_CHANNEL_4
+#define BTN_BAJAR_PIN       GPIO_PIN_13 //boton  bajar contador
 
 /* Mapeo de segmentos DISPLAY:
  * PD0 -> Seg A (Pin 10)
@@ -66,6 +64,10 @@
 #define SEG_G_PIN           GPIO_PIN_6
 #define SEG_ALL_MASK        (SEG_A_PIN | SEG_B_PIN | SEG_C_PIN | \
                              SEG_D_PIN | SEG_E_PIN | SEG_F_PIN | SEG_G_PIN)
+
+//POTENCIÓMETRO
+#define LED_BRILLO_TIM      (&htim4) //Canal 4 para el regulador de brillo
+#define LED_BRILLO_CH       TIM_CHANNEL_4
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -75,6 +77,8 @@
 
 /* Private variables ---------------------------------------------------------*/
 ADC_HandleTypeDef hadc1;
+
+I2C_HandleTypeDef hi2c1;
 
 TIM_HandleTypeDef htim4;
 
@@ -93,6 +97,9 @@ static const uint8_t tabla_digitos_7seg[10] = {
     0x7F, // 8: A B C D E F G
     0x6F  // 9: A B C D   F G
 };
+static I2C_LCD_HandleTypeDef lcd1; //Handler Pantalla LCD
+static volatile uint8_t turno_actual = 0U;   // 0 = Equipo Azul, 1 = Equipo Rojo
+static uint8_t turno_mostrado = 255U;        // Fuerza escribir en el LCD al inicio
 static uint8_t contador = 0;
 static volatile bool flag_subir = false; //Flag Display
 static volatile bool flag_bajar = false; //Flag Display
@@ -106,14 +113,19 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_TIM4_Init(void);
+static void MX_I2C1_Init(void);
 /* USER CODE BEGIN PFP */
 static void mostrar_digito_7seg(uint8_t digito); // Enciende los segmentos PD0..PD6
 static void actualizar_brillo_led_adc(void);        // Lee ADC1 (PA1) y ajusta el PWM de TIM4_CH4 (PD15)
+
+//Funciones pantalla LCD
+static void mostrar_turno_lcd(uint8_t turno);// Escribe "Turno equipo azul" o "Turno equipo rojo" en la pantalla según el turno.
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+//FUNCIONES DISPLAY
 static void mostrar_digito_7seg(uint8_t digito)
 {
     if (digito > 9U) //Protección ante fallos
@@ -135,6 +147,8 @@ static void mostrar_digito_7seg(uint8_t digito)
     if (mask & (1U << 5)) HAL_GPIO_WritePin(GPIOD, SEG_F_PIN, GPIO_PIN_RESET);
     if (mask & (1U << 6)) HAL_GPIO_WritePin(GPIOD, SEG_G_PIN, GPIO_PIN_RESET);
 }
+
+//FUNCIONES REGULADOR BRILLO
 static void actualizar_brillo_led_adc(void)
 {
     HAL_ADC_Start(&hadc1);
@@ -153,6 +167,25 @@ static void actualizar_brillo_led_adc(void)
     }
     HAL_ADC_Stop(&hadc1);
 }
+
+//FUNCIONES PANTALLA LCD
+
+static void mostrar_turno_lcd(uint8_t turno)//Escribe "Turno equipo azul" o "Turno equipo rojo"
+{
+    lcd_clear(&lcd1);
+    lcd_gotoxy(&lcd1, 0, 0);
+
+    if (turno == 0U)//De momento no hay forma de cambiar de turno
+    {
+        lcd_puts(&lcd1, "Turno equipo azul");
+    }
+    else
+    {
+        lcd_puts(&lcd1, "Turno equipo rojo");
+    }
+}
+
+
 
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) //Configuración de la función callback (activa flags)
 {
@@ -175,6 +208,8 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) //Configuración de la función c
         }
     }
 }
+
+
 /* USER CODE END 0 */
 
 /**
@@ -197,6 +232,9 @@ int main(void)
 
   /* USER CODE END Init */
 
+  /* Configure the system clock */
+  SystemClock_Config();
+
   /* USER CODE BEGIN SysInit */
   SystemClock_Config();
   /* USER CODE END SysInit */
@@ -205,8 +243,20 @@ int main(void)
   MX_GPIO_Init();
   MX_ADC1_Init();
   MX_TIM4_Init();
+  MX_I2C1_Init();
   /* USER CODE BEGIN 2 */
   mostrar_digito_7seg(contador);
+
+      lcd1.hi2c = &hi2c1;
+      lcd1.address = LCD_I2C_ADDR;
+      lcd_init(&lcd1);
+      lcd_clear(&lcd1);
+      mostrar_turno_lcd(turno_actual);
+      turno_mostrado = turno_actual;
+
+      HAL_TIM_PWM_Start(LED_BRILLO_TIM, LED_BRILLO_CH);
+      actualizar_brillo_led_adc();
+      ultimo_tick_adc = HAL_GetTick();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -214,8 +264,8 @@ int main(void)
   while (1)
       {
           /* USER CODE BEGIN WHILE */
+	  	  //Actualizar, para cambiar el display
           bool actualizar = false;
-
           if (flag_subir)
           {
               flag_subir = false;
@@ -234,6 +284,15 @@ int main(void)
           {
               mostrar_digito_7seg(contador);
           }
+
+          //MOSTRAR TURNO EN LCD
+          uint8_t turno_snapshot = turno_actual;
+                  if (turno_snapshot != turno_mostrado)
+                  {
+                      mostrar_turno_lcd(turno_snapshot);
+                      turno_mostrado = turno_snapshot;
+                  }
+           //REGULADOR DE BRILLO
           uint32_t ahora = HAL_GetTick();
              if ((ahora - ultimo_tick_adc) >= ADC_READ_MS)
              {
@@ -245,6 +304,7 @@ int main(void)
     /* USER CODE BEGIN 3 */
   /* USER CODE END 3 */
 }
+
 /**
   * @brief System Clock Configuration
   * @retval None
@@ -335,6 +395,40 @@ static void MX_ADC1_Init(void)
   /* USER CODE BEGIN ADC1_Init 2 */
 
   /* USER CODE END ADC1_Init 2 */
+
+}
+
+/**
+  * @brief I2C1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_I2C1_Init(void)
+{
+
+  /* USER CODE BEGIN I2C1_Init 0 */
+
+  /* USER CODE END I2C1_Init 0 */
+
+  /* USER CODE BEGIN I2C1_Init 1 */
+
+  /* USER CODE END I2C1_Init 1 */
+  hi2c1.Instance = I2C1;
+  hi2c1.Init.ClockSpeed = 100000;
+  hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
+  hi2c1.Init.OwnAddress1 = 0;
+  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+  hi2c1.Init.OwnAddress2 = 0;
+  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN I2C1_Init 2 */
+
+  /* USER CODE END I2C1_Init 2 */
 
 }
 
