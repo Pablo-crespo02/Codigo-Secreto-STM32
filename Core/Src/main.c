@@ -18,27 +18,46 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "i2c_lcd.h"
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-
+typedef struct {
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+} Rgb;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
 #define CONTADOR_MIN        0U //Valor mínimo del display
 #define CONTADOR_MAX        7U //valor máximo del display
 #define DEBOUNCE_MS         200U //ms de antirrebote
 #define ADC_READ_MS         20U //intervalo de tiempo en ms entre lecturas del potenciómetro
-#define PWM_MAX_ARR         4095U //Tope del contador PWM
-#define PWM_MIN_BRILLO      30U     // Minimo visible para que no se apague el LED con el brillo al minimo
 #define LCD_I2C_ADDR        0x4E    // Dirección I2C de la "mochila" del LCD
+
+//CASILLAS Y LEDS
+#define N_CASILLAS          20U     // 20 posiciones del tablero
+#define LEDS_POR_CASILLA    4U      // 4 LEDs por cada posicion activa
+#define N_LEDS_USADOS       (N_CASILLAS * LEDS_POR_CASILLA)
+#define N_LEDS_TOTAL        120U    // 120 LEDs totales en la tira
+#define WS_RESET_SLOTS      50U     // Ranuras en bajo (>50 us) para cerrar la trama WS2812B
+
+//LUCES DEL JUEGO
+#define C_APAGADO           ((Rgb){  0,   0,    0})
+#define C_ROJO              ((Rgb){255,   0,    0})
+#define C_GRIS              ((Rgb){ 60,  60,   60})
+#define C_AZUL              ((Rgb){  0,   0,  255})
+#define C_NEGRO             ((Rgb){ 80,   0,   80})
 
 //DISPLAY
 #define BTN_SUBIR_PORT      GPIOB
@@ -66,8 +85,8 @@
                              SEG_D_PIN | SEG_E_PIN | SEG_F_PIN | SEG_G_PIN)
 
 //POTENCIÓMETRO
-#define LED_BRILLO_TIM      (&htim4) //Canal 4 para el regulador de brillo
-#define LED_BRILLO_CH       TIM_CHANNEL_4
+#define LED_TIM              (&htim3)        // Timer para la tira LED WS2812B
+#define LED_TIM_CH           TIM_CHANNEL_2   // Canal 2 de TIM3 (PIN PB5)
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -80,7 +99,8 @@ ADC_HandleTypeDef hadc1;
 
 I2C_HandleTypeDef hi2c1;
 
-TIM_HandleTypeDef htim4;
+TIM_HandleTypeDef htim3;
+DMA_HandleTypeDef hdma_tim3_ch2;
 
 /* USER CODE BEGIN PV */
 /* En anodo comun: 1 = segmento encendido, 0 = apagado.
@@ -106,25 +126,41 @@ static volatile bool flag_bajar = false; //Flag Display
 static uint32_t ultimo_tick_subir = 0U;
 static uint32_t ultimo_tick_bajar = 0U;
 static uint32_t ultimo_tick_adc = 0U;
+
+static Rgb leds[N_LEDS_TOTAL];
+static uint16_t ws_buf[N_LEDS_TOTAL * 24U + WS_RESET_SLOTS];
+static volatile bool ws_ocupado = false;
+
+/* Elige que posiciones (grupos de 4 LEDs) se encienden: 1 = ON, 0 = OFF */
+static uint8_t casillas_activas[N_CASILLAS] = {
+    1U, 0U, 1U, 0U, 1U,		//Ejemplo
+    0U, 1U, 0U, 1U, 0U,		//Ejemplo
+    1U, 1U, 1U, 0U, 0U,		//Ejemplo
+    0U, 0U, 1U, 1U, 1U		//Ejemplo
+};
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
 static void MX_ADC1_Init(void);
-static void MX_TIM4_Init(void);
 static void MX_I2C1_Init(void);
+static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
-static void mostrar_digito_7seg(uint8_t digito); // Enciende los segmentos PD0..PD6
-static void actualizar_brillo_led_adc(void);        // Lee ADC1 (PA1) y ajusta el PWM de TIM4_CH4 (PD15)
-
-//Funciones pantalla LCD
-static void mostrar_turno_lcd(uint8_t turno);// Escribe "Turno equipo azul" o "Turno equipo rojo" en la pantalla según el turno.
+static void mostrar_digito_7seg(uint8_t digito); 				   // Enciende los segmentos PD0..PD6
+static uint8_t leer_brillo_pct_adc(void);                          // Lee ADC1 (PA1) y devuelve brillo de 0 a 100 %.
+static Rgb ajustar_brillo(Rgb color_original, uint8_t porcentaje); // Escala RGB según el % de brillo.
+static void LED_set_casilla(uint8_t casilla, Rgb c);            // Pinta los 4 LEDs de una casilla (0..19).
+static void LED_show(void);                                     // Codifica en GRB/PWM y envía por DMA.
+static void actualizar_tira_leds(uint8_t brillo_pct);              // Actualiza 20 casillas, apaga 40 LEDs extra y muestra.
+static void mostrar_turno_lcd(uint8_t turno);					   // Escribe "Turno equipo azul" o "Turno equipo rojo" en la pantalla según el turno.
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
 //FUNCIONES DISPLAY
 static void mostrar_digito_7seg(uint8_t digito)
 {
@@ -149,25 +185,111 @@ static void mostrar_digito_7seg(uint8_t digito)
 }
 
 //FUNCIONES REGULADOR BRILLO
-static void actualizar_brillo_led_adc(void)
+static uint8_t leer_brillo_pct_adc(void)
 {
+    uint8_t brillo_pct = 0U; //Porcentaje de brillo
+
     HAL_ADC_Start(&hadc1);
     if (HAL_ADC_PollForConversion(&hadc1, 10U) == HAL_OK)
     {
         uint32_t valor_adc = HAL_ADC_GetValue(&hadc1); // 0..4095 (12 bits)
-        uint32_t arr = LED_BRILLO_TIM->Instance->ARR;
-
-        /* Escala 0..4095 a PWM_MIN_BRILLO..PWM_MAX_ARR */
-        uint32_t pulso_base = PWM_MIN_BRILLO +
-                              ((valor_adc * (PWM_MAX_ARR - PWM_MIN_BRILLO)) / PWM_MAX_ARR);
-
-        uint32_t compare = (arr == PWM_MAX_ARR) ? pulso_base : ((pulso_base * arr) / PWM_MAX_ARR);
-
-        __HAL_TIM_SET_COMPARE(LED_BRILLO_TIM, LED_BRILLO_CH, compare);
+        brillo_pct = (uint8_t)((valor_adc * 100U) / 4095U);
     }
     HAL_ADC_Stop(&hadc1);
+
+    return brillo_pct;
 }
 
+static Rgb ajustar_brillo(Rgb color_original, uint8_t porcentaje)
+{
+    Rgb c_atenuado;
+    c_atenuado.r = (uint8_t)(((uint32_t)color_original.r * porcentaje) / 100U);
+    c_atenuado.g = (uint8_t)(((uint32_t)color_original.g * porcentaje) / 100U);
+    c_atenuado.b = (uint8_t)(((uint32_t)color_original.b * porcentaje) / 100U);
+    return c_atenuado;
+}
+
+static void LED_set_casilla(uint8_t casilla, Rgb c)
+{
+    if (casilla >= N_CASILLAS)
+    {
+        return;
+    }
+
+    uint16_t inicio = (uint16_t)(casilla * LEDS_POR_CASILLA);
+    for (uint8_t k = 0U; k < LEDS_POR_CASILLA; k++)
+    {
+        leds[inicio + k] = c;
+    }
+}
+
+static void actualizar_tira_leds(uint8_t brillo_pct)
+{
+    Rgb color_base = (turno_actual == 0U) ? C_AZUL : C_ROJO;
+    Rgb color_brillo = ajustar_brillo(color_base, brillo_pct);
+
+    /* 1. Actualiza los 20 grupos de 4 LEDs */
+    for (uint8_t c = 0U; c < N_CASILLAS; c++)
+    {
+        if (casillas_activas[c] != 0U)
+        {
+            LED_set_casilla(c, color_brillo);
+        }
+        else
+        {
+            LED_set_casilla(c, C_APAGADO);
+        }
+    }
+
+    /* 2. Deja apagados los 40 LEDs sobrantes */
+    for (uint16_t i = N_LEDS_USADOS; i < N_LEDS_TOTAL; i++)
+    {
+        leds[i] = C_APAGADO;
+    }
+
+    LED_show();
+}
+
+static void LED_show(void)
+{
+    if (ws_ocupado)
+    {
+        return;
+    }
+
+    uint32_t arr = LED_TIM->Instance->ARR + 1U;
+    uint16_t t1 = (uint16_t)((arr * 2U) / 3U);
+    uint16_t t0 = (uint16_t)(arr / 3U);
+    uint16_t *p = ws_buf;
+
+    for (uint16_t i = 0U; i < N_LEDS_TOTAL; i++)
+    {
+        /* WS2812B espera el orden GRB */
+        uint32_t grb = ((uint32_t)leds[i].g << 16) |
+                       ((uint32_t)leds[i].r << 8)  |
+                       (uint32_t)leds[i].b;
+
+        for (int b = 23; b >= 0; b--)
+        {
+            *p++ = (grb & (1UL << b)) ? t1 : t0;
+        }
+    }
+
+    memset(p, 0, WS_RESET_SLOTS * sizeof(*p));
+
+    ws_ocupado = true;
+    HAL_TIM_PWM_Start_DMA(LED_TIM, LED_TIM_CH, (uint32_t *)ws_buf,
+                          (uint16_t)(sizeof(ws_buf) / sizeof(ws_buf[0])));
+}
+
+void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim)
+{
+    if (htim == LED_TIM)
+    {
+        HAL_TIM_PWM_Stop_DMA(LED_TIM, LED_TIM_CH);
+        ws_ocupado = false;
+    }
+}
 //FUNCIONES PANTALLA LCD
 
 static void mostrar_turno_lcd(uint8_t turno)//Escribe "Turno equipo azul" o "Turno equipo rojo"
@@ -236,14 +358,15 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
-  SystemClock_Config();
+
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_ADC1_Init();
-  MX_TIM4_Init();
   MX_I2C1_Init();
+  MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
   mostrar_digito_7seg(contador);
 
@@ -254,8 +377,7 @@ int main(void)
       mostrar_turno_lcd(turno_actual);
       turno_mostrado = turno_actual;
 
-      HAL_TIM_PWM_Start(LED_BRILLO_TIM, LED_BRILLO_CH);
-      actualizar_brillo_led_adc();
+      actualizar_tira_leds(leer_brillo_pct_adc());
       ultimo_tick_adc = HAL_GetTick();
   /* USER CODE END 2 */
 
@@ -292,15 +414,16 @@ int main(void)
                       mostrar_turno_lcd(turno_snapshot);
                       turno_mostrado = turno_snapshot;
                   }
+
            //REGULADOR DE BRILLO
           uint32_t ahora = HAL_GetTick();
-             if ((ahora - ultimo_tick_adc) >= ADC_READ_MS)
-             {
-              ultimo_tick_adc = ahora;
-              actualizar_brillo_led_adc();
-             }
+          if ((ahora - ultimo_tick_adc) >= ADC_READ_MS)
+                  {
+                      ultimo_tick_adc = ahora;
+                      actualizar_tira_leds(leer_brillo_pct_adc());
+                  }
     /* USER CODE END WHILE */
-      }
+
     /* USER CODE BEGIN 3 */
   /* USER CODE END 3 */
 }
@@ -433,46 +556,46 @@ static void MX_I2C1_Init(void)
 }
 
 /**
-  * @brief TIM4 Initialization Function
+  * @brief TIM3 Initialization Function
   * @param None
   * @retval None
   */
-static void MX_TIM4_Init(void)
+static void MX_TIM3_Init(void)
 {
 
-  /* USER CODE BEGIN TIM4_Init 0 */
+  /* USER CODE BEGIN TIM3_Init 0 */
 
-  /* USER CODE END TIM4_Init 0 */
+  /* USER CODE END TIM3_Init 0 */
 
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
   TIM_MasterConfigTypeDef sMasterConfig = {0};
   TIM_OC_InitTypeDef sConfigOC = {0};
 
-  /* USER CODE BEGIN TIM4_Init 1 */
+  /* USER CODE BEGIN TIM3_Init 1 */
 
-  /* USER CODE END TIM4_Init 1 */
-  htim4.Instance = TIM4;
-  htim4.Init.Prescaler = 0;
-  htim4.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim4.Init.Period = 4096-1;
-  htim4.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim4.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  if (HAL_TIM_Base_Init(&htim4) != HAL_OK)
+  /* USER CODE END TIM3_Init 1 */
+  htim3.Instance = TIM3;
+  htim3.Init.Prescaler = 0;
+  htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim3.Init.Period = 19;
+  htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
   {
     Error_Handler();
   }
   sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
-  if (HAL_TIM_ConfigClockSource(&htim4, &sClockSourceConfig) != HAL_OK)
+  if (HAL_TIM_ConfigClockSource(&htim3, &sClockSourceConfig) != HAL_OK)
   {
     Error_Handler();
   }
-  if (HAL_TIM_PWM_Init(&htim4) != HAL_OK)
+  if (HAL_TIM_PWM_Init(&htim3) != HAL_OK)
   {
     Error_Handler();
   }
   sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
   sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-  if (HAL_TIMEx_MasterConfigSynchronization(&htim4, &sMasterConfig) != HAL_OK)
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim3, &sMasterConfig) != HAL_OK)
   {
     Error_Handler();
   }
@@ -480,14 +603,30 @@ static void MX_TIM4_Init(void)
   sConfigOC.Pulse = 0;
   sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
   sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-  if (HAL_TIM_PWM_ConfigChannel(&htim4, &sConfigOC, TIM_CHANNEL_4) != HAL_OK)
+  if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_2) != HAL_OK)
   {
     Error_Handler();
   }
-  /* USER CODE BEGIN TIM4_Init 2 */
+  /* USER CODE BEGIN TIM3_Init 2 */
 
-  /* USER CODE END TIM4_Init 2 */
-  HAL_TIM_MspPostInit(&htim4);
+  /* USER CODE END TIM3_Init 2 */
+  HAL_TIM_MspPostInit(&htim3);
+
+}
+
+/**
+  * Enable DMA controller clock
+  */
+static void MX_DMA_Init(void)
+{
+
+  /* DMA controller clock enable */
+  __HAL_RCC_DMA1_CLK_ENABLE();
+
+  /* DMA interrupt init */
+  /* DMA1_Stream5_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Stream5_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Stream5_IRQn);
 
 }
 
